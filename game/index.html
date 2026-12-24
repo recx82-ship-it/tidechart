@@ -1,0 +1,855 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tidechart — an open-world delivery game</title>
+<style>
+  html,body{margin:0;height:100%;background:#10202b;overflow:hidden;font-family:Georgia,'Times New Roman',serif}
+  #wrap{position:fixed;inset:0}
+  canvas{display:block;width:100%;height:100%}
+  #hud{position:absolute;inset:0;pointer-events:none;color:#fff8e7;text-shadow:0 1px 3px rgba(0,0,0,.65)}
+  .panel{background:rgba(16,34,43,.78);border:1px solid rgba(255,214,140,.55);border-radius:12px;padding:10px 14px;backdrop-filter:blur(3px)}
+  #quest{position:absolute;top:14px;left:14px;max-width:340px}
+  #quest h1{margin:0 0 2px;font-size:21px;letter-spacing:.4px;color:#ffd68c}
+  #quest .sub{font-size:12.5px;opacity:.85;font-style:italic;margin-bottom:7px}
+  #questText{font-size:15px;line-height:1.35}
+  #questDist{font-size:13px;color:#9fe3c0;margin-top:4px}
+  #stats{position:absolute;top:14px;right:14px;text-align:right;font-size:15px;line-height:1.5}
+  #stats b{color:#ffd68c}
+  #bar{width:150px;height:9px;background:rgba(255,255,255,.18);border-radius:5px;margin:4px 0 2px auto;overflow:hidden}
+  #barFill{height:100%;width:100%;background:linear-gradient(90deg,#57c98a,#b7e26b);border-radius:5px}
+  #hint{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);font-size:14.5px;white-space:nowrap}
+  #hint b{color:#ffd68c}
+  #toast{position:absolute;left:50%;top:18%;transform:translateX(-50%);font-size:24px;color:#ffe9b0;opacity:0;transition:opacity .35s;text-align:center}
+  #dialog{position:absolute;left:50%;bottom:64px;transform:translateX(-50%);width:min(560px,86vw);display:none}
+  #dialog .who{color:#ffd68c;font-size:16px;margin-bottom:3px}
+  #dialog .line{font-size:16.5px;line-height:1.45}
+  #dialog .next{font-size:12.5px;opacity:.8;margin-top:6px}
+  #overlay{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(8,20,28,.55);pointer-events:auto}
+  #overlay .card{max-width:620px;width:88vw;max-height:86vh;overflow:auto}
+  #overlay h2{margin:0 0 8px;color:#ffd68c;font-size:30px}
+  #overlay p,#overlay li{font-size:15.5px;line-height:1.5}
+  #overlay ul{margin:6px 0;padding-left:20px}
+  kbd{background:#243b47;border:1px solid #5b7a89;border-bottom-width:2px;border-radius:5px;padding:0 6px;font-family:inherit;font-size:13px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+  <div id="hud">
+    <div id="quest" class="panel">
+      <h1>Tidechart</h1>
+      <div class="sub">Three parcels. One valley. Mind the tide.</div>
+      <div id="questText"></div>
+      <div id="questDist"></div>
+    </div>
+    <div id="stats" class="panel">
+      <div>Coins <b id="coins">0</b> &nbsp; Shells <b id="shells">0/12</b></div>
+      <div id="clock">Morning</div>
+      <div>Stamina</div><div id="bar"><div id="barFill"></div></div>
+    </div>
+    <div id="toast"></div>
+    <div id="dialog" class="panel"><div class="who"></div><div class="line"></div><div class="next">Press E to continue</div></div>
+    <div id="hint" class="panel"><b>WASD</b> walk &nbsp; <b>Shift</b> sprint &nbsp; <b>E</b> talk / ride &nbsp; <b>M</b> map &nbsp; <b>Click</b> set route &nbsp; <b>H</b> help</div>
+    <div id="overlay"><div class="card panel" id="overlayCard"></div></div>
+  </div>
+</div>
+<script>
+'use strict';
+/* Tidechart — an original open-world delivery game.
+   A hand-drawn coastal valley on one canvas: walk or drive a pony cart
+   between six landmarks, carry three parcels for the valley folk,
+   gather shells, and finish before full dark. No assets, no network:
+   every tree, roof and wave below is drawn by this file. */
+
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let VW = 0, VH = 0, DPR = 1;
+function resize(){ DPR = Math.min(devicePixelRatio||1, 2); VW = innerWidth; VH = innerHeight;
+  cv.width = VW*DPR; cv.height = VH*DPR; }
+addEventListener('resize', resize); resize();
+
+const WORLD = { w: 3400, h: 2500 };
+const clamp = (v,a,b)=>v<a?a:v>b?b:v;
+const dist = (a,b)=>Math.hypot(a.x-b.x, a.y-b.y);
+const lerp = (a,b,t)=>a+(b-a)*t;
+// Deterministic scatter so the valley is the same every visit.
+let seed = 20261224;
+const rnd = ()=>{ seed = (seed*1664525 + 1013904223) >>> 0; return seed/4294967296; };
+const rr = (a,b)=>a + rnd()*(b-a);
+
+/* ---------- geography ---------- */
+// The river Silt runs north-south at x~2350, bending as it goes; the sea
+// takes the east edge. Roads stitch the landmarks together.
+const riverX = y => 2350 + Math.sin(y/420)*170 + Math.sin(y/173)*45;
+const LANDMARKS = [
+  { id:'market',     name:'Brine Market',      x:1050, y:1180, icon:'⚖' },
+  { id:'windmill',   name:'Gullwing Windmill', x:640,  y:560,  icon:'✿' },
+  { id:'observatory',name:'Starloft Observatory', x:1500, y:380, icon:'☾' },
+  { id:'farm',       name:'Hollowbrook Farm',  x:820,  y:1900, icon:'♣' },
+  { id:'ferry',      name:'Silt Ferry Dock',   x:2160, y:1420, icon:'⚓' },
+  { id:'lighthouse', name:'Emberlight Lighthouse', x:3050, y:760, icon:'✦' },
+];
+const ROADS = [ // polylines, drawn as packed-earth tracks
+  [[1050,1180],[820,980],[700,760],[640,560]],
+  [[1050,1180],[1240,820],[1400,560],[1500,380]],
+  [[1050,1180],[950,1520],[860,1740],[820,1900]],
+  [[1050,1180],[1500,1240],[1900,1340],[2160,1420]],
+  [[2520,1420],[2780,1150],[2980,900],[3050,760]],   // east bank, past the bridge
+  [[2160,1420],[2380,1420],[2520,1420]],             // the bridge itself
+  [[820,1900],[1400,2050],[2050,1980],[2620,2050],[3050,1900]],
+  [[1500,380],[2050,300],[2620,420],[3050,760]],
+];
+const BRIDGE = { x1:2220, x2:2500, y:1420, half:46 };
+
+const buildings = []; // {x,y,w,h,roof,wall,label?} — solid
+function house(x,y,w,h,roof,wall,label){ buildings.push({x,y,w,h,roof,wall,label}); }
+// Brine Market town
+house(920,1060,120,86,'#b5523c','#f2e2c4','Bakery'); house(1080,1040,104,80,'#7d4a63','#efe6d2','Chandlery');
+house(950,1280,110,82,'#3f6d6a','#f4ead2','Inn');    house(1120,1290,96,76,'#c07a35','#f7ecd4','Post Office');
+house(840,1180,84,68,'#8a5a3b','#efe0c2');           house(1200,1160,88,70,'#5d6e46','#f2e8ce');
+house(1010,940,92,70,'#a34a4a','#f6eeda');           house(1180,920,80,64,'#46617d','#eee4cc');
+// Farm + scattered cottages
+house(760,1820,150,96,'#9c4a32','#f0dfbc','Barn');   house(940,1960,96,72,'#6b7a44','#f4ead0','Farmhouse');
+house(420,1500,88,66,'#7d5a8a','#f2e6d0');           house(1680,900,92,70,'#b5523c','#f6ecd4');
+house(1780,1750,96,72,'#3f6d6a','#efe4c8');          house(2820,1620,100,76,'#c07a35','#f7ecd4','Net Loft');
+house(560,300,84,64,'#46617d','#eee4cc');            house(2050,620,88,66,'#8a5a3b','#f2e8ce');
+
+const trees = [], rocks = [], flowers = [], reeds = [], shells = [];
+function onRoad(x,y){ for(const road of ROADS) for(let i=0;i<road.length-1;i++){
+  const [ax,ay]=road[i],[bx,by]=road[i+1];
+  const t=clamp(((x-ax)*(bx-ax)+(y-ay)*(by-ay))/((bx-ax)**2+(by-ay)**2),0,1);
+  if(Math.hypot(x-(ax+(bx-ax)*t), y-(ay+(by-ay)*t))<58) return true; } return false; }
+function inWater(x,y){ return x > 3160 || Math.abs(x-riverX(y)) < 95; }
+function clearOf(x,y,pad){ if(inWater(x,y)||onRoad(x,y)) return false;
+  for(const b of buildings) if(x>b.x-pad&&x<b.x+b.w+pad&&y>b.y-pad&&y<b.y+b.h+pad) return false;
+  for(const L of LANDMARKS) if(Math.hypot(x-L.x,y-L.y)<120) return false; return true; }
+for(let i=0;i<900 && trees.length<330;i++){ const x=rr(60,WORLD.w-60), y=rr(60,WORLD.h-60);
+  if(clearOf(x,y,26)) trees.push({x,y,s:rr(.75,1.35),hue:rr(-14,14),pine:rnd()<.34}); }
+for(let i=0;i<260 && rocks.length<70;i++){ const x=rr(60,WORLD.w-60), y=rr(60,WORLD.h-60);
+  if(clearOf(x,y,14)) rocks.push({x,y,s:rr(.6,1.5),a:rr(0,6.28)}); }
+for(let i=0;i<1400 && flowers.length<520;i++){ const x=rr(40,WORLD.w-40), y=rr(40,WORLD.h-40);
+  if(!inWater(x,y)&&!onRoad(x,y)) flowers.push({x,y,c:['#f6d365','#ef8fb5','#ffffff','#b49ae0'][i%4]}); }
+for(let y=40;y<WORLD.h;y+=26){ reeds.push({x:riverX(y)-104+rr(-8,8),y:y+rr(-8,8)});
+  reeds.push({x:riverX(y)+104+rr(-8,8),y:y+rr(-8,8)}); }
+const SHELL_SPOTS=[[3120,420],[3100,1080],[3130,1560],[3080,2050],[2280,300],[2240,900],
+  [2260,1900],[2520,600],[2560,1750],[1600,2280],[700,2280],[2980,2300]];
+for(const [x,y] of SHELL_SPOTS) shells.push({x,y,taken:false,spin:rr(0,6.28)});
+
+/* ---------- people & parcels ---------- */
+const npcs = [
+  { name:'Maren the Miller', home:'windmill', x:690, y:640, color:'#c9573f', hat:'#f2d38a' },
+  { name:'Old Tam, Ferryman', home:'ferry', x:2120, y:1360, color:'#3f6d6a', hat:'#e8e0c8' },
+  { name:'Iris the Astronomer', home:'observatory', x:1560, y:470, color:'#5a4a8a', hat:'#2e2a4a' },
+  { name:'Bram the Farmer', home:'farm', x:900, y:1880, color:'#6b7a44', hat:'#d9b36a' },
+  { name:'Sella the Keeper', home:'lighthouse', x:3000, y:850, color:'#e0e6ea', hat:'#b5523c' },
+  { name:'Pip', home:'market', x:1020, y:1140, color:'#d98a2b', hat:'#7d4a63', wander:130 },
+  { name:'Nan Bramble', home:'market', x:1140, y:1240, color:'#7d4a63', hat:'#f2e2c4', wander:110 },
+];
+for(const n of npcs){ n.hx=n.x; n.hy=n.y; n.dir=rr(0,6.28); n.t=rr(0,4); n.walk=0; }
+
+// The day's work: three parcels, each a leg across the valley.
+const QUESTS = [
+  { from:'Maren the Miller', to:'Old Tam, Ferryman', item:'a sack of stone-ground flour',
+    ask:'Courier! Tam at the ferry dock is out of flour again. Take him this sack — mind the bridge planks, they sing when the cart is heavy.',
+    thanks:'Flour! Maren remembered. Tell her the river owes her one. Here — coin for the road.',
+    reward:12 },
+  { from:'Old Tam, Ferryman', to:'Sella the Keeper', item:'a crate of lamp oil',
+    ask:'Since you are crossing anyway: lamp oil for Sella at Emberlight. East bank road, past the net loft. Keep it upright, mind.',
+    thanks:'Oil, and not a drop spilled. The light stays lit tonight because of you, courier.',
+    reward:18 },
+  { from:'Iris the Astronomer', to:'Bram the Farmer', item:'a brass star-chart tube',
+    ask:'Bram swears by planting under the right stars. This chart tube is his — the observatory path, then south through the market.',
+    thanks:'A star chart! Now the beans will know when to wake. You have earned your supper and then some.',
+    reward:15 },
+];
+/* ---------- state ---------- */
+const player = { x:1050, y:1120, r:15, dir:0, walk:0, stamina:1, coins:0, shells:0, inCart:false };
+const cart = { x:1120, y:1120, a:-0.4, speed:0 };
+let questIdx = 0, carrying = false, finished = false;
+let dayT = 0.16;              // 0 dawn … 1 full dark; a day lasts ~9 minutes
+let tideT = 0.3;              // tide clock: 0 low … 1 high, full cycle ~4 minutes
+let weather = 'clear', weatherT = 50;
+let cam = { x:player.x, y:player.y };
+let waypoint = null, dialog = null, toastT = 0, showMap = false, paused = false;
+const keys = {};
+const $ = id => document.getElementById(id);
+
+function questTarget(){
+  if(finished) return null;
+  const q = QUESTS[questIdx];
+  const who = carrying ? q.to : q.from;
+  return npcs.find(n=>n.name===who);
+}
+function questText(){
+  if(finished) return 'All three parcels delivered. The valley can rest — and so can you, courier.';
+  const q = QUESTS[questIdx];
+  return carrying ? `Carrying ${q.item} — deliver it to <b>${q.to}</b>.`
+                  : `See <b>${q.from}</b> about ${q.item}.`;
+}
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.opacity=1; toastT=3.2; }
+function refreshHud(){
+  $('questText').innerHTML = questText();
+  $('coins').textContent = player.coins;
+  $('shells').textContent = player.shells + '/12';
+  const t = questTarget();
+  $('questDist').textContent = t ? `▸ ${Math.round(dist(player,t)/10)} paces ${compass(t)}` : '';
+  const names = ['Dawn','Morning','Midday','Afternoon','Golden hour','Dusk','Nightfall'];
+  const tide = tideT<0.25?'low tide — causeways open':tideT<0.55?'tide rising':tideT<0.8?'high tide — causeways drowned':'tide falling';
+  $('clock').textContent = names[Math.min(6,Math.floor(dayT*7))] + ' · ' + tide +
+    (weather==='rain' ? ' · rain' : '');
+  $('barFill').style.width = Math.round(player.stamina*100)+'%';
+}
+function compass(t){ const a=Math.atan2(t.y-player.y,t.x-player.x);
+  return ['east','south-east','south','south-west','west','north-west','north','north-east']
+    [Math.round(((a*180/Math.PI)+360)%360/45)%8]; }
+
+/* ---------- sound: tiny WebAudio chimes, no files ---------- */
+let audio = null, muted = false;
+function chime(notes){ if(muted) return;
+  try{ audio = audio || new (window.AudioContext||window.webkitAudioContext)();
+    notes.forEach((f,i)=>{ const o=audio.createOscillator(), g=audio.createGain();
+      o.type='sine'; o.frequency.value=f; g.gain.setValueAtTime(.12, audio.currentTime+i*.11);
+      g.gain.exponentialRampToValueAtTime(.001, audio.currentTime+i*.11+.5);
+      o.connect(g).connect(audio.destination); o.start(audio.currentTime+i*.11);
+      o.stop(audio.currentTime+i*.11+.55); });
+  }catch(e){} }
+
+/* ---------- collision ---------- */
+// Tidal causeways: stone paths across the Silt and out to the lighthouse
+// islet, walkable only while the tide is low.
+const CAUSEWAYS = [ {x1:1980,y1:760,x2:2620,y2:700}, {x1:2860,y1:1180,x2:3140,y2:980} ];
+const tideHigh = ()=> tideT > 0.55;
+function onCauseway(x,y){ for(const c of CAUSEWAYS){
+  const t=clamp(((x-c.x1)*(c.x2-c.x1)+(y-c.y1)*(c.y2-c.y1))/((c.x2-c.x1)**2+(c.y2-c.y1)**2),0,1);
+  if(Math.hypot(x-(c.x1+(c.x2-c.x1)*t), y-(c.y1+(c.y2-c.y1)*t))<40) return true; } return false; }
+function blocked(x,y,r){
+  if(x<r+8||y<r+8||x>WORLD.w-r-8||y>WORLD.h-r-8) return true;
+  const onBridge = x>BRIDGE.x1&&x<BRIDGE.x2&&Math.abs(y-BRIDGE.y)<BRIDGE.half;
+  if(inWater(x,y) && !onBridge && !(onCauseway(x,y)&&!tideHigh())) return true;
+  for(const b of buildings)
+    if(x>b.x-r&&x<b.x+b.w+r&&y>b.y-r&&y<b.y+b.h+r) return true;
+  return false;
+}
+function moveActor(a, dx, dy, r){
+  if(!blocked(a.x+dx, a.y, r)) a.x += dx;
+  if(!blocked(a.x, a.y+dy, r)) a.y += dy;
+}
+
+/* ---------- interaction ---------- */
+function nearestNpc(maxD){ let best=null,bd=maxD;
+  for(const n of npcs){ const d=dist(player,n); if(d<bd){bd=d;best=n;} } return best; }
+function interact(){
+  if(dialog){ advanceDialog(); return; }
+  const n = nearestNpc(86);
+  if(n && !player.inCart){ talkTo(n); return; }
+  if(player.inCart){ player.inCart=false; player.x=cart.x+34; player.y=cart.y+10;
+    toast('You hop down from the cart.'); return; }
+  if(dist(player,cart)<86){ player.inCart=true; toast('The pony knows the roads. WASD to drive.'); chime([392,523]); }
+}
+function talkTo(n){
+  const q = QUESTS[questIdx];
+  if(!finished && !carrying && n.name===q.from){
+    dialog = { who:n.name, lines:[q.ask], done:()=>{ carrying=true;
+      toast('Parcel aboard: ' + q.item); chime([523,659,784]); refreshHud(); } };
+  } else if(!finished && carrying && n.name===q.to){
+    dialog = { who:n.name, lines:[q.thanks], done:()=>{ carrying=false; player.coins+=q.reward;
+      questIdx++; chime([659,784,988,1319]);
+      if(questIdx>=QUESTS.length){ finished=true; showWin(); }
+      else toast('Delivered! +' + q.reward + ' coins');
+      refreshHud(); } };
+  } else {
+    const small = {
+      'Maren the Miller':'Wind is fair today. The sails have not rested since dawn.',
+      'Old Tam, Ferryman':'River reads the tide chart better than I do, and I wrote it.',
+      'Iris the Astronomer':'Clear skies tonight, if the rain keeps its promise to stay away.',
+      'Bram the Farmer':'Beans, barley, and a fence that argues back. That is farming.',
+      'Sella the Keeper':'Emberlight has burned every night for forty years. I intend forty more.',
+      'Pip':'I counted the market pigeons. There are more than yesterday. Suspicious.',
+      'Nan Bramble':'Mind the causeways, love. The tide does not wait for couriers.',
+    }[n.name] || 'Fine day for the road.';
+    dialog = { who:n.name, lines:[small], done:null };
+  }
+  showDialog();
+}
+function showDialog(){ const d=$('dialog'); d.style.display='block';
+  d.querySelector('.who').textContent = dialog.who;
+  d.querySelector('.line').textContent = dialog.lines[0]; }
+function advanceDialog(){ const done = dialog.done; dialog=null; $('dialog').style.display='none';
+  if(done) done(); }
+function showWin(){
+  const mins = Math.round(dayT*540/60);
+  $('overlayCard').innerHTML = `<h2>The valley rests 🌙</h2>
+    <p>All three parcels delivered, ${player.coins} coins earned, ${player.shells} of 12 shells gathered.</p>
+    <p>The ferry bell rings once. Emberlight turns its slow eye over the water.
+       Somewhere a farmer plants by starlight. Good work, courier.</p>
+    <p>Keep wandering as long as you like — press <kbd>Esc</kbd> to close, or reload to run the day again.</p>`;
+  $('overlay').style.display='flex'; paused=true;
+}
+function showHelp(){
+  $('overlayCard').innerHTML = `<h2>How to play</h2>
+    <p>You are the Saltmarsh courier. Three parcels wait across the valley;
+       deliver them all before full dark, on foot or by pony cart.</p>
+    <ul>
+      <li><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> or arrows — walk / drive</li>
+      <li><kbd>Shift</kbd> — sprint (watch your stamina)</li>
+      <li><kbd>E</kbd> — talk, take a parcel, climb on or off the cart</li>
+      <li><kbd>M</kbd> — valley map &nbsp; <kbd>Click</kbd> — drop a route marker</li>
+      <li><kbd>H</kbd> — this help &nbsp; <kbd>N</kbd> — sound on/off &nbsp; <kbd>Esc</kbd> — close</li>
+    </ul>
+    <p><b>Mind the tide.</b> The stone causeways across the Silt and out to the
+       lighthouse islet drown at high tide and open again as it falls — the
+       clock in the corner reads the water for you. The bridge always holds.</p>
+    <p>Twelve moon shells hide along the shores. Gather them all, if the road allows.</p>`;
+  $('overlay').style.display='flex'; paused=true;
+}
+
+/* ---------- input ---------- */
+addEventListener('keydown', e=>{
+  const k = e.key.toLowerCase(); keys[k]=true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k)) e.preventDefault();
+  if(k==='e') interact();
+  if(k==='m') showMap = !showMap;
+  if(k==='h') showHelp();
+  if(k==='n'){ muted=!muted; toast(muted?'Sound off':'Sound on'); }
+  if(k==='escape'){ $('overlay').style.display='none'; paused=false; showMap=false; }
+});
+addEventListener('keyup', e=>{ keys[e.key.toLowerCase()]=false; });
+cv.addEventListener('click', e=>{
+  waypoint = { x: cam.x + (e.clientX-VW/2), y: cam.y + (e.clientY-VH/2) };
+  chime([880]);
+});
+
+/* ---------- update ---------- */
+function update(dt){
+  if(paused) return;
+  dayT = Math.min(1, dayT + dt/540);
+  tideT = (tideT + dt/240) % 1;
+  weatherT -= dt;
+  if(weatherT<0){ weather = weather==='clear' && Math.random()<.45 ? 'rain' : 'clear';
+    weatherT = weather==='rain' ? 26 : 55; if(weather==='rain') toast('Rain sweeps in off the sea…'); }
+  if(toastT>0){ toastT-=dt; if(toastT<=0) $('toast').style.opacity=0; }
+
+  const ax = (keys['d']||keys['arrowright']?1:0) - (keys['a']||keys['arrowleft']?1:0);
+  const ay = (keys['s']||keys['arrowdown']?1:0) - (keys['w']||keys['arrowup']?1:0);
+  if(player.inCart){
+    // Cart: steer with A/D, roll with W/S — momentum and a wide turning circle.
+    if(ax) cart.a += ax*dt*1.7*(cart.speed<0?-1:1);
+    const target = ay<0 ? 340 : ay>0 ? -130 : 0;
+    cart.speed = lerp(cart.speed, target, Math.min(1,dt*1.6));
+    const nx = cart.x + Math.cos(cart.a)*cart.speed*dt;
+    const ny = cart.y + Math.sin(cart.a)*cart.speed*dt;
+    if(!blocked(nx,ny,26)){ cart.x=nx; cart.y=ny; } else cart.speed*=.4;
+    player.x=cart.x; player.y=cart.y; player.dir=cart.a;
+    player.walk += Math.abs(cart.speed)*dt*.05;
+    player.stamina = Math.min(1, player.stamina + dt*.08);
+  } else if(ax||ay){
+    const sprint = (keys['shift']) && player.stamina>0.02;
+    const sp = sprint ? 330 : 205;
+    if(sprint) player.stamina = Math.max(0, player.stamina - dt*.22);
+    else player.stamina = Math.min(1, player.stamina + dt*.1);
+    const m = Math.hypot(ax,ay);
+    moveActor(player, ax/m*sp*dt, ay/m*sp*dt, player.r);
+    player.dir = Math.atan2(ay,ax); player.walk += dt*(sprint?13:9);
+  } else player.stamina = Math.min(1, player.stamina + dt*.14);
+
+  for(const n of npcs){ // gentle wandering around home
+    n.t -= dt;
+    if(n.t<0){ n.t = rr(1.5,4); n.dir = rr(0,6.28); }
+    const range = n.wander || 60;
+    if(Math.hypot(n.x-n.hx,n.y-n.hy) > range) n.dir = Math.atan2(n.hy-n.y, n.hx-n.x);
+    if(!dialog || dialog.who!==n.name){
+      moveActor(n, Math.cos(n.dir)*34*dt, Math.sin(n.dir)*34*dt, 13);
+      n.walk += dt*6;
+    }
+  }
+  for(const s of shells) if(!s.taken && dist(player,s)<34){
+    s.taken=true; player.shells++; toast(`Moon shell gathered (${player.shells}/12)`);
+    chime([1047,1319]); refreshHud();
+    if(player.shells===12){ player.coins+=25; toast('All twelve shells! Nan pays 25 coins for the set.'); }
+  }
+  if(waypoint && dist(player,waypoint)<26) waypoint=null;
+  cam.x = lerp(cam.x, clamp(player.x, VW/2-200, WORLD.w-VW/2+200), Math.min(1,dt*5));
+  cam.y = lerp(cam.y, clamp(player.y, VH/2-160, WORLD.h-VH/2+160), Math.min(1,dt*5));
+  refreshHud();
+}
+/* ---------- drawing ---------- */
+function rr2(x,y,w,h,r){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); }
+function shadow(x,y,rx,ry){ ctx.fillStyle='rgba(20,40,30,.25)';
+  ctx.beginPath(); ctx.ellipse(x,y,rx,ry,0,0,6.29); ctx.fill(); }
+
+function drawTerrain(t){
+  // Meadow base with soft patchwork fields.
+  const g = ctx.createLinearGradient(0,0,WORLD.w,WORLD.h);
+  g.addColorStop(0,'#8fbf6a'); g.addColorStop(.5,'#7ab35e'); g.addColorStop(1,'#93c173');
+  ctx.fillStyle=g; ctx.fillRect(0,0,WORLD.w,WORLD.h);
+  const fields=[[200,200,700,420,'#a8c96e'],[1300,700,620,480,'#c9bd6e'],[300,2050,760,380,'#86b964'],
+    [1650,1500,560,520,'#a3c46a'],[2550,300,560,420,'#b5c978'],[2550,1850,620,520,'#8fbf6a'],
+    [150,900,520,420,'#9cc46d'],[1750,150,520,340,'#c2c274']];
+  for(const [x,y,w,h,c] of fields){ ctx.fillStyle=c; rr2(x,y,w,h,60); ctx.fill();
+    ctx.strokeStyle='rgba(90,120,60,.35)'; ctx.lineWidth=3; ctx.stroke();
+    ctx.strokeStyle='rgba(90,120,60,.18)'; ctx.lineWidth=2;
+    for(let i=1;i<6;i++){ ctx.beginPath(); ctx.moveTo(x+20,y+h*i/6); ctx.lineTo(x+w-20,y+h*i/6); ctx.stroke(); } }
+  // Sandy shore along the sea and riverbanks.
+  ctx.fillStyle='#e8d29a'; ctx.fillRect(3100,0,WORLD.w-3100,WORLD.h);
+  ctx.strokeStyle='#e8d29a'; ctx.lineWidth=236; ctx.lineCap='round';
+  ctx.beginPath(); for(let y=-40;y<=WORLD.h+40;y+=40){ const x=riverX(y);
+    y===-40?ctx.moveTo(x,y):ctx.lineTo(x,y); } ctx.stroke();
+  // The Silt itself, with moving light.
+  ctx.strokeStyle='#3e8fa8'; ctx.lineWidth=190;
+  ctx.beginPath(); for(let y=-40;y<=WORLD.h+40;y+=40){ const x=riverX(y);
+    y===-40?ctx.moveTo(x,y):ctx.lineTo(x,y); } ctx.stroke();
+  ctx.strokeStyle='rgba(190,235,245,.5)'; ctx.lineWidth=5;
+  for(let i=0;i<46;i++){ const y=(i*173 + t*36)% (WORLD.h+80)-40, x=riverX(y)+Math.sin(i*7.3)*58;
+    ctx.beginPath(); ctx.moveTo(x-26,y); ctx.quadraticCurveTo(x,y-7,x+26,y); ctx.stroke(); }
+  // Sea.
+  const sg=ctx.createLinearGradient(3160,0,WORLD.w,0);
+  sg.addColorStop(0,'#4aa3b8'); sg.addColorStop(1,'#2c6e96');
+  ctx.fillStyle=sg; ctx.fillRect(3160,0,WORLD.w-3160,WORLD.h);
+  ctx.strokeStyle='rgba(220,245,250,.55)'; ctx.lineWidth=4;
+  for(let i=0;i<30;i++){ const y=(i*211+t*22)%(WORLD.h+60)-30, x=3200+((i*97)%170);
+    ctx.beginPath(); ctx.moveTo(x,y); ctx.quadraticCurveTo(x+24,y-6,x+48,y); ctx.stroke(); }
+  // Causeways, drowning as the tide rises.
+  for(const c of CAUSEWAYS){
+    ctx.strokeStyle = tideHigh() ? 'rgba(120,130,120,.35)' : '#b8ab8c';
+    ctx.lineWidth=52; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(c.x1,c.y1); ctx.lineTo(c.x2,c.y2); ctx.stroke();
+    ctx.strokeStyle='rgba(90,80,60,.5)'; ctx.lineWidth=3; ctx.setLineDash([14,18]);
+    ctx.beginPath(); ctx.moveTo(c.x1,c.y1); ctx.lineTo(c.x2,c.y2); ctx.stroke(); ctx.setLineDash([]);
+    if(tideHigh()){ ctx.strokeStyle='rgba(80,160,190,.45)'; ctx.lineWidth=56;
+      ctx.beginPath(); ctx.moveTo(c.x1,c.y1); ctx.lineTo(c.x2,c.y2); ctx.stroke(); }
+  }
+  // Roads.
+  for(const road of ROADS){
+    ctx.strokeStyle='#cbb27e'; ctx.lineWidth=44; ctx.lineJoin='round'; ctx.lineCap='round';
+    ctx.beginPath(); road.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y)); ctx.stroke();
+    ctx.strokeStyle='#bfa26e'; ctx.lineWidth=34;
+    ctx.beginPath(); road.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y)); ctx.stroke();
+    ctx.strokeStyle='rgba(255,244,210,.65)'; ctx.lineWidth=3; ctx.setLineDash([16,22]);
+    ctx.beginPath(); road.forEach(([x,y],i)=>i?ctx.lineTo(x,y):ctx.moveTo(x,y)); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  // Bridge planks over the Silt.
+  ctx.fillStyle='#8a6844'; ctx.fillRect(BRIDGE.x1,BRIDGE.y-BRIDGE.half,BRIDGE.x2-BRIDGE.x1,BRIDGE.half*2);
+  ctx.strokeStyle='rgba(60,40,20,.55)'; ctx.lineWidth=3;
+  for(let x=BRIDGE.x1+12;x<BRIDGE.x2;x+=26){ ctx.beginPath();
+    ctx.moveTo(x,BRIDGE.y-BRIDGE.half); ctx.lineTo(x,BRIDGE.y+BRIDGE.half); ctx.stroke(); }
+  ctx.fillStyle='#6e5233';
+  ctx.fillRect(BRIDGE.x1,BRIDGE.y-BRIDGE.half-8,BRIDGE.x2-BRIDGE.x1,9);
+  ctx.fillRect(BRIDGE.x1,BRIDGE.y+BRIDGE.half-1,BRIDGE.x2-BRIDGE.x1,9);
+  // Flowers, reeds, rocks.
+  for(const f of flowers){ ctx.fillStyle=f.c;
+    ctx.beginPath(); ctx.arc(f.x,f.y,3.2,0,6.29); ctx.fill(); }
+  ctx.strokeStyle='#5d8a4e'; ctx.lineWidth=3;
+  for(const r of reeds){ ctx.beginPath(); ctx.moveTo(r.x,r.y);
+    ctx.quadraticCurveTo(r.x+4,r.y-16,r.x+Math.sin(t*1.4+r.y)*6,r.y-26); ctx.stroke(); }
+  for(const r of rocks){ shadow(r.x+4,r.y+6,16*r.s,7*r.s); ctx.fillStyle='#9aa3a0';
+    ctx.beginPath(); ctx.ellipse(r.x,r.y,16*r.s,11*r.s,r.a,0,6.29); ctx.fill();
+    ctx.fillStyle='#b7beb9'; ctx.beginPath();
+    ctx.ellipse(r.x-4*r.s,r.y-4*r.s,9*r.s,6*r.s,r.a,0,6.29); ctx.fill(); }
+}
+
+function drawBuilding(b){
+  shadow(b.x+b.w/2+8,b.y+b.h+8,b.w*.55,13);
+  ctx.fillStyle=b.wall; rr2(b.x,b.y+18,b.w,b.h-18,5); ctx.fill();
+  ctx.strokeStyle='rgba(90,60,35,.4)'; ctx.lineWidth=2; ctx.stroke();
+  // Roof with ridge and shingles.
+  ctx.fillStyle=b.roof; ctx.beginPath();
+  ctx.moveTo(b.x-9,b.y+24); ctx.lineTo(b.x+b.w/2,b.y-16); ctx.lineTo(b.x+b.w+9,b.y+24);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle='rgba(0,0,0,.22)'; ctx.lineWidth=2;
+  for(let i=1;i<4;i++){ const y=b.y+24-40*i/4, inset=(b.w/2+9)*i/4;
+    ctx.beginPath(); ctx.moveTo(b.x-9+inset,y); ctx.lineTo(b.x+b.w+9-inset,y); ctx.stroke(); }
+  // Door + warm windows.
+  ctx.fillStyle='#6e4a2c'; rr2(b.x+b.w/2-11,b.y+b.h-34,22,34,4); ctx.fill();
+  ctx.fillStyle= dayT>0.62 ? '#ffd98a' : '#bfe0ea';
+  for(const wx of [b.x+14, b.x+b.w-30]){ rr2(wx,b.y+34,16,18,3); ctx.fill();
+    ctx.strokeStyle='#6e4a2c'; ctx.lineWidth=2; ctx.stroke(); }
+  if(b.label){ ctx.font='600 15px Georgia'; ctx.textAlign='center';
+    ctx.fillStyle='rgba(30,45,40,.85)'; ctx.fillText(b.label,b.x+b.w/2,b.y-24); }
+}
+
+function drawLandmark(L,t){
+  ctx.save(); ctx.translate(L.x,L.y);
+  if(L.id==='windmill'){
+    shadow(10,66,54,13);
+    ctx.fillStyle='#f2e6cc'; ctx.beginPath();
+    ctx.moveTo(-34,64); ctx.lineTo(-20,-64); ctx.lineTo(20,-64); ctx.lineTo(34,64); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='rgba(90,60,35,.4)'; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle='#b5523c'; ctx.beginPath();
+    ctx.moveTo(-27,-60); ctx.lineTo(0,-96); ctx.lineTo(27,-60); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#6e4a2c'; rr2(-11,30,22,34,4); ctx.fill();
+    ctx.fillStyle= dayT>0.62?'#ffd98a':'#bfe0ea'; rr2(-8,-34,16,18,3); ctx.fill();
+    ctx.save(); ctx.translate(0,-58); ctx.rotate(t*.55);
+    for(let i=0;i<4;i++){ ctx.rotate(Math.PI/2);
+      ctx.fillStyle='#f7efdb'; ctx.beginPath();
+      ctx.moveTo(0,0); ctx.lineTo(13,-16); ctx.lineTo(11,-96); ctx.lineTo(-3,-96); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle='#8a6844'; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(2,-98); ctx.stroke(); }
+    ctx.restore();
+    ctx.fillStyle='#6e4a2c'; ctx.beginPath(); ctx.arc(0,-58,8,0,6.29); ctx.fill();
+  } else if(L.id==='lighthouse'){
+    shadow(12,78,46,12);
+    for(let i=0;i<5;i++){ ctx.fillStyle=i%2?'#e8e2d4':'#c24b3a';
+      const w0=40-i*4.4, w1=40-(i+1)*4.4, y0=76-i*34, y1=76-(i+1)*34;
+      ctx.beginPath(); ctx.moveTo(-w0,y0); ctx.lineTo(-w1,y1); ctx.lineTo(w1,y1); ctx.lineTo(w0,y0);
+      ctx.closePath(); ctx.fill(); }
+    ctx.fillStyle='#33424e'; rr2(-24,-118,48,26,5); ctx.fill();
+    const glow = dayT>0.45 ? 1 : .35;
+    ctx.fillStyle=`rgba(255,224,140,${.95*glow})`;
+    ctx.beginPath(); ctx.arc(0,-105,13,0,6.29); ctx.fill();
+    ctx.fillStyle='#8a3324'; ctx.beginPath();
+    ctx.moveTo(-28,-118); ctx.lineTo(0,-146); ctx.lineTo(28,-118); ctx.closePath(); ctx.fill();
+    if(dayT>0.45){ const a=t*.5;
+      const grd=ctx.createRadialGradient(0,-105,10,0,-105,420);
+      grd.addColorStop(0,'rgba(255,230,160,.4)'); grd.addColorStop(1,'rgba(255,230,160,0)');
+      ctx.fillStyle=grd; ctx.beginPath(); ctx.moveTo(0,-105);
+      ctx.arc(0,-105,420,a-.16,a+.16); ctx.closePath(); ctx.fill(); }
+  } else if(L.id==='observatory'){
+    shadow(8,58,66,14);
+    ctx.fillStyle='#d9d4c4'; rr2(-56,-6,112,64,8); ctx.fill();
+    ctx.strokeStyle='rgba(70,70,90,.4)'; ctx.lineWidth=2; ctx.stroke();
+    ctx.fillStyle='#4a5a7d'; ctx.beginPath(); ctx.arc(0,-4,58,Math.PI,0); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,.35)';
+    for(let i=1;i<4;i++){ ctx.beginPath(); ctx.arc(0,-4,58*i/4,Math.PI,0); ctx.stroke(); }
+    ctx.save(); ctx.translate(0,-34); ctx.rotate(-.65);
+    ctx.fillStyle='#c9a44e'; rr2(0,-9,96,18,8); ctx.fill();
+    ctx.fillStyle='#8a6d2e'; rr2(78,-12,22,24,5); ctx.fill(); ctx.restore();
+    ctx.fillStyle='#5a4a8a'; rr2(-12,24,24,34,4); ctx.fill();
+    ctx.fillStyle= dayT>0.62?'#ffd98a':'#bfe0ea';
+    rr2(-44,18,17,19,3); ctx.fill(); rr2(28,18,17,19,3); ctx.fill();
+  } else if(L.id==='ferry'){
+    // Dock, moored ferry, crates and a lantern post.
+    ctx.fillStyle='#8a6844'; ctx.fillRect(-10,-16,150,32);
+    ctx.strokeStyle='rgba(60,40,20,.55)'; ctx.lineWidth=3;
+    for(let x=2;x<140;x+=24){ ctx.beginPath(); ctx.moveTo(x,-16); ctx.lineTo(x,16); ctx.stroke(); }
+    ctx.save(); ctx.translate(196,Math.sin(t*1.3)*4); ctx.rotate(Math.sin(t*.9)*.02);
+    ctx.fillStyle='#7d4a33'; ctx.beginPath();
+    ctx.moveTo(-72,-24); ctx.lineTo(72,-24); ctx.lineTo(52,26); ctx.lineTo(-52,26); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='#a8703f'; ctx.fillRect(-72,-30,144,9);
+    ctx.fillStyle='#f2e6cc'; rr2(-26,-58,52,30,4); ctx.fill();
+    ctx.fillStyle='#3f6d6a'; ctx.beginPath();
+    ctx.moveTo(-32,-58); ctx.lineTo(0,-78); ctx.lineTo(32,-58); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle='#a8703f'; rr2(-64,26,30,30,3); ctx.fill(); rr2(-30,32,24,24,3); ctx.fill();
+    ctx.strokeStyle='#6e4a2c'; ctx.lineWidth=2;
+    ctx.strokeRect(-64,26,30,30); ctx.strokeRect(-30,32,24,24);
+    ctx.strokeStyle='#33424e'; ctx.lineWidth=5;
+    ctx.beginPath(); ctx.moveTo(-84,34); ctx.lineTo(-84,-38); ctx.stroke();
+    ctx.fillStyle= dayT>0.55?'#ffd98a':'#dfe9ec';
+    ctx.beginPath(); ctx.arc(-84,-46,9,0,6.29); ctx.fill();
+  } else if(L.id==='market'){
+    // Striped stalls around a fountain.
+    ctx.fillStyle='#9db8bd'; ctx.beginPath(); ctx.arc(0,0,44,0,6.29); ctx.fill();
+    ctx.fillStyle='#5fa8bc'; ctx.beginPath(); ctx.arc(0,0,36,0,6.29); ctx.fill();
+    ctx.strokeStyle='rgba(230,250,255,.8)'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.arc(0,0,20+Math.sin(t*3)*3,0,6.29); ctx.stroke();
+    ctx.fillStyle='#c9d6d8'; ctx.beginPath(); ctx.arc(0,0,9,0,6.29); ctx.fill();
+    const stalls=[[-120,-70,'#c9573f'],[70,-84,'#3f6d6a'],[-128,44,'#d98a2b'],[76,52,'#7d4a63']];
+    for(const [x,y,c] of stalls){ shadow(x+40,y+52,52,10);
+      ctx.fillStyle='#8a6844'; ctx.fillRect(x,y+22,84,34);
+      for(let i=0;i<6;i++){ ctx.fillStyle=i%2?'#f7efdb':c;
+        ctx.beginPath(); ctx.moveTo(x-6+i*16,y+24); ctx.lineTo(x+2+i*16,y-16);
+        ctx.lineTo(x+10+i*16,y+24); ctx.closePath(); ctx.fill(); }
+      ctx.fillStyle='#e8b64c';
+      for(let i=0;i<5;i++){ ctx.beginPath(); ctx.arc(x+12+i*16,y+36,6,0,6.29); ctx.fill(); } }
+  } else if(L.id==='farm'){
+    // Crop rows, hay bales and a scarecrow.
+    for(let rI=0;rI<5;rI++) for(let cI=0;cI<9;cI++){
+      ctx.strokeStyle='#c9a44e'; ctx.lineWidth=3;
+      const x=-150+cI*26, y=66+rI*22;
+      ctx.beginPath(); ctx.moveTo(x,y); ctx.lineTo(x+Math.sin(t*2+x)*3,y-17); ctx.stroke();
+      ctx.fillStyle='#e0bc5e'; ctx.beginPath(); ctx.arc(x,y-19,4.4,0,6.29); ctx.fill(); }
+    for(const [x,y] of [[120,84],[168,118],[96,140]]){
+      shadow(x+3,y+12,24,7); ctx.fillStyle='#dfc06a';
+      ctx.beginPath(); ctx.arc(x,y,21,0,6.29); ctx.fill();
+      ctx.strokeStyle='#b8943e'; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.arc(x,y,13,0,6.29); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x,y,6,0,6.29); ctx.stroke(); }
+    ctx.strokeStyle='#6e4a2c'; ctx.lineWidth=5;
+    ctx.beginPath(); ctx.moveTo(-196,96); ctx.lineTo(-196,20); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-228,44); ctx.lineTo(-164,44); ctx.stroke();
+    ctx.fillStyle='#7d4a63'; rr2(-212,38,32,42,6); ctx.fill();
+    ctx.fillStyle='#f2d38a'; ctx.beginPath(); ctx.arc(-196,24,13,0,6.29); ctx.fill();
+    ctx.fillStyle='#d9b36a'; ctx.fillRect(-216,12,40,7);
+  }
+  ctx.restore();
+  // Name plate.
+  ctx.font='600 17px Georgia'; ctx.textAlign='center';
+  const w=ctx.measureText(L.name).width+22;
+  ctx.fillStyle='rgba(16,34,43,.72)'; rr2(L.x-w/2,L.y-178,w,27,13); ctx.fill();
+  ctx.fillStyle='#ffe9b0'; ctx.fillText(`${L.icon} ${L.name}`,L.x,L.y-159);
+}
+
+function drawTree(tr,t){
+  shadow(tr.x+7*tr.s,tr.y+9*tr.s,26*tr.s,9*tr.s);
+  ctx.fillStyle='#6e4a2c'; ctx.fillRect(tr.x-4*tr.s,tr.y-16*tr.s,8*tr.s,20*tr.s);
+  if(tr.pine){
+    for(let i=0;i<3;i++){ const w=(34-i*8)*tr.s, y=tr.y-(14+i*24)*tr.s;
+      ctx.fillStyle=`hsl(${128+tr.hue},38%,${26+i*5}%)`;
+      ctx.beginPath(); ctx.moveTo(tr.x-w,y); ctx.lineTo(tr.x,y-42*tr.s);
+      ctx.lineTo(tr.x+w,y); ctx.closePath(); ctx.fill(); }
+  } else {
+    const sway=Math.sin(t*1.1+tr.x*.01)*2*tr.s;
+    for(const [ox,oy,r,l] of [[0,-46,30,34],[-20,-32,22,30],[20,-32,22,38],[0,-62,22,42]]){
+      ctx.fillStyle=`hsl(${104+tr.hue},42%,${l}%)`;
+      ctx.beginPath(); ctx.arc(tr.x+ox*tr.s+sway,tr.y+oy*tr.s,r*tr.s,0,6.29); ctx.fill(); }
+    ctx.fillStyle='rgba(255,240,190,.35)';
+    ctx.beginPath(); ctx.arc(tr.x-9*tr.s+sway,tr.y-58*tr.s,11*tr.s,0,6.29); ctx.fill();
+  }
+}
+
+function drawPerson(x,y,dir,walk,coat,hat,isPlayer){
+  shadow(x+3,y+15,15,6);
+  const bob=Math.abs(Math.sin(walk))*3, leg=Math.sin(walk)*8;
+  ctx.strokeStyle='#4a3a30'; ctx.lineWidth=6; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(x,y+4-bob); ctx.lineTo(x+leg*.6,y+16); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x,y+4-bob); ctx.lineTo(x-leg*.6,y+16); ctx.stroke();
+  ctx.fillStyle=coat; rr2(x-11,y-20-bob,22,27,8); ctx.fill();
+  ctx.strokeStyle=coat; ctx.lineWidth=6;
+  ctx.beginPath(); ctx.moveTo(x-10,y-14-bob); ctx.lineTo(x-15,y+2-bob-leg*.4); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x+10,y-14-bob); ctx.lineTo(x+15,y+2-bob+leg*.4); ctx.stroke();
+  ctx.fillStyle='#f0c297'; ctx.beginPath(); ctx.arc(x,y-29-bob,10,0,6.29); ctx.fill();
+  ctx.fillStyle=hat; ctx.beginPath(); ctx.arc(x,y-33-bob,10.5,Math.PI,0); ctx.fill();
+  ctx.fillRect(x-14,y-34-bob,28,4);
+  if(isPlayer){ // courier satchel + scarf
+    ctx.fillStyle='#8a5a2e'; rr2(x+6,y-12-bob,13,15,3); ctx.fill();
+    ctx.fillStyle='#f2d38a'; ctx.fillRect(x-10,y-21-bob,20,6);
+    if(carrying){ ctx.fillStyle='#c9a86a'; rr2(x-13,y-44-bob,26,18,3); ctx.fill();
+      ctx.strokeStyle='#8a6844'; ctx.lineWidth=2; ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x,y-44-bob); ctx.lineTo(x,y-26-bob); ctx.stroke(); }
+  }
+}
+
+function drawCart(t){
+  ctx.save(); ctx.translate(cart.x,cart.y); ctx.rotate(cart.a);
+  shadow(0,20,58,15);
+  // Pony.
+  const trot = Math.abs(cart.speed)>8 ? Math.sin(player.walk*2.4)*7 : 0;
+  ctx.strokeStyle='#7a5a44'; ctx.lineWidth=7; ctx.lineCap='round';
+  for(const [lx,ph] of [[34,0],[44,3.14],[-2,3.14],[8,0]]){
+    ctx.beginPath(); ctx.moveTo(lx,4); ctx.lineTo(lx+Math.sin(player.walk*2.4+ph)* (Math.abs(cart.speed)>8?8:0),26);
+    ctx.stroke(); }
+  ctx.fillStyle='#9a7455'; rr2(-6,-17,58,32,15); ctx.fill();
+  ctx.fillStyle='#8a6547'; ctx.beginPath(); ctx.ellipse(58,-14,17,11,-.5,0,6.29); ctx.fill();
+  ctx.fillStyle='#6e4a2c'; ctx.beginPath(); ctx.ellipse(70,-8,9,7,-.4,0,6.29); ctx.fill();
+  ctx.fillStyle='#5d4030'; ctx.beginPath();
+  ctx.moveTo(44,-24); ctx.quadraticCurveTo(28,-6,34,10); ctx.quadraticCurveTo(46,-4,52,-18);
+  ctx.closePath(); ctx.fill(); // mane
+  ctx.fillStyle='#2e2018'; ctx.beginPath(); ctx.arc(60,-17,2.6,0,6.29); ctx.fill();
+  ctx.strokeStyle='#5d4030'; ctx.lineWidth=6;
+  ctx.beginPath(); ctx.moveTo(-6,-8); ctx.quadraticCurveTo(-20,2,-16,20); ctx.stroke(); // tail
+  // Shafts + cart bed with parcels and barrels.
+  ctx.strokeStyle='#6e4a2c'; ctx.lineWidth=5;
+  ctx.beginPath(); ctx.moveTo(6,-12); ctx.lineTo(-34,-16); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(6,12); ctx.lineTo(-34,16); ctx.stroke();
+  ctx.fillStyle='#a8703f'; rr2(-96,-30,64,60,6); ctx.fill();
+  ctx.strokeStyle='#7d5228'; ctx.lineWidth=3; ctx.stroke();
+  ctx.strokeStyle='rgba(90,55,25,.5)'; ctx.lineWidth=2;
+  for(let i=1;i<4;i++){ ctx.beginPath(); ctx.moveTo(-96,-30+i*15); ctx.lineTo(-32,-30+i*15); ctx.stroke(); }
+  ctx.fillStyle='#c9a86a'; rr2(-88,-24,30,26,3); ctx.fill();
+  ctx.fillStyle='#b5523c'; rr2(-56,-2,24,22,3); ctx.fill();
+  ctx.fillStyle='#8a6844'; ctx.beginPath(); ctx.arc(-72,16,13,0,6.29); ctx.fill();
+  ctx.strokeStyle='#5d4030'; ctx.beginPath(); ctx.arc(-72,16,13,0,6.29); ctx.stroke();
+  // Wheels.
+  for(const wy of [-34,34]){ ctx.save(); ctx.translate(-64,wy);
+    ctx.rotate(player.walk*1.4);
+    ctx.strokeStyle='#5d4030'; ctx.lineWidth=5;
+    ctx.beginPath(); ctx.arc(0,0,17,0,6.29); ctx.stroke();
+    ctx.lineWidth=3;
+    for(let i=0;i<4;i++){ ctx.rotate(Math.PI/4);
+      ctx.beginPath(); ctx.moveTo(-17,0); ctx.lineTo(17,0); ctx.stroke(); }
+    ctx.restore(); }
+  ctx.restore();
+}
+function drawRoute(){
+  const t = questTarget();
+  ctx.save();
+  if(t){ // dotted golden route to the quest giver / recipient
+    ctx.strokeStyle='rgba(255,214,110,.85)'; ctx.lineWidth=4;
+    ctx.setLineDash([4,16]); ctx.lineCap='round';
+    ctx.lineDashOffset = -performance.now()/28;
+    ctx.beginPath(); ctx.moveTo(player.x,player.y-10);
+    const mx=(player.x+t.x)/2, my=(player.y+t.y)/2 - 90;
+    ctx.quadraticCurveTo(mx,my,t.x,t.y-16); ctx.stroke(); ctx.setLineDash([]);
+    const bobY = Math.sin(performance.now()/300)*6;
+    ctx.fillStyle='#ffd66e'; ctx.strokeStyle='#8a5a1e'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(t.x,t.y-58+bobY); ctx.lineTo(t.x-13,t.y-86+bobY);
+    ctx.lineTo(t.x+13,t.y-86+bobY); ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#5d3d10'; ctx.font='bold 19px Georgia'; ctx.textAlign='center';
+    ctx.fillText('!',t.x,t.y-66+bobY);
+  }
+  if(waypoint){
+    ctx.strokeStyle='rgba(140,230,200,.9)'; ctx.lineWidth=3.5;
+    ctx.setLineDash([3,13]); ctx.lineDashOffset=-performance.now()/24;
+    ctx.beginPath(); ctx.moveTo(player.x,player.y-8);
+    ctx.lineTo(waypoint.x,waypoint.y); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle='#8ce6c8'; ctx.beginPath();
+    ctx.arc(waypoint.x,waypoint.y,7+Math.sin(performance.now()/240)*2,0,6.29); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawMap(full){
+  const w = full? Math.min(VW*.84,940,(VH-150)*WORLD.w/WORLD.h) : 252, h = w*WORLD.h/WORLD.w;
+  const x0 = full? (VW-w)/2 : VW-w-16, y0 = full? (VH-h)/2-18 : VH-h-64;
+  const sx = x=>x0 + x/WORLD.w*w, sy = y=>y0 + y/WORLD.h*h;
+  ctx.save();
+  ctx.fillStyle='rgba(16,34,43,.88)'; rr2(x0-10,y0-10,w+20,h+20,16); ctx.fill();
+  ctx.strokeStyle='rgba(255,214,140,.6)'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#7ab35e'; rr2(x0,y0,w,h,10); ctx.fill();
+  ctx.fillStyle='#4aa3b8'; ctx.fillRect(sx(3160),y0,w-(sx(3160)-x0),h);
+  ctx.strokeStyle='#3e8fa8'; ctx.lineWidth=Math.max(3,w*.028); ctx.lineCap='round';
+  ctx.beginPath(); for(let y=0;y<=WORLD.h;y+=80){ const x=riverX(y);
+    y===0?ctx.moveTo(sx(x),sy(y)):ctx.lineTo(sx(x),sy(y)); } ctx.stroke();
+  ctx.strokeStyle= tideHigh()?'rgba(140,170,190,.6)':'#e8d29a'; ctx.lineWidth=Math.max(2,w*.012);
+  ctx.setLineDash([5,5]);
+  for(const c of CAUSEWAYS){ ctx.beginPath();
+    ctx.moveTo(sx(c.x1),sy(c.y1)); ctx.lineTo(sx(c.x2),sy(c.y2)); ctx.stroke(); }
+  ctx.setLineDash([]);
+  ctx.strokeStyle='#e5cf96'; ctx.lineWidth=Math.max(1.6,w*.008); ctx.lineJoin='round';
+  for(const road of ROADS){ ctx.beginPath();
+    road.forEach(([x,y],i)=>i?ctx.lineTo(sx(x),sy(y)):ctx.moveTo(sx(x),sy(y))); ctx.stroke(); }
+  for(const b of buildings){ ctx.fillStyle='#8a5a3b';
+    ctx.fillRect(sx(b.x),sy(b.y),Math.max(2,b.w/WORLD.w*w),Math.max(2,b.h/WORLD.h*h)); }
+  ctx.textAlign='center';
+  for(const L of LANDMARKS){
+    ctx.fillStyle='#ffd68c'; ctx.beginPath(); ctx.arc(sx(L.x),sy(L.y),full?6:4,0,6.29); ctx.fill();
+    ctx.strokeStyle='#7a5518'; ctx.lineWidth=1.6; ctx.stroke();
+    if(full){ ctx.font='600 15px Georgia'; ctx.fillStyle='#fff3d6';
+      ctx.shadowColor='rgba(0,0,0,.7)'; ctx.shadowBlur=4;
+      ctx.fillText(L.name,sx(L.x),sy(L.y)-12); ctx.shadowBlur=0; }
+  }
+  const t=questTarget();
+  if(t){ ctx.strokeStyle='#ffd66e'; ctx.lineWidth=2.4; ctx.setLineDash([4,6]);
+    ctx.beginPath(); ctx.moveTo(sx(player.x),sy(player.y)); ctx.lineTo(sx(t.x),sy(t.y)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle='#ffd66e'; ctx.font='bold 17px Georgia';
+    ctx.fillText('!',sx(t.x),sy(t.y)-10); }
+  if(waypoint){ ctx.fillStyle='#8ce6c8'; ctx.beginPath();
+    ctx.arc(sx(waypoint.x),sy(waypoint.y),5,0,6.29); ctx.fill(); }
+  // You, with a facing tick.
+  ctx.fillStyle='#ffffff'; ctx.beginPath(); ctx.arc(sx(player.x),sy(player.y),full?7:5,0,6.29); ctx.fill();
+  ctx.strokeStyle='#b5523c'; ctx.lineWidth=2.6; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(sx(player.x),sy(player.y));
+  ctx.lineTo(sx(player.x)+Math.cos(player.dir)*13, sy(player.y)+Math.sin(player.dir)*13); ctx.stroke();
+  if(full){ ctx.font='600 21px Georgia'; ctx.fillStyle='#ffe9b0'; ctx.textAlign='left';
+    ctx.fillText('The Saltmarsh Valley',x0+6,y0-20);
+    ctx.font='italic 14.5px Georgia'; ctx.fillStyle='#cfe4d8';
+    ctx.fillText(tideHigh()?'High tide — the dashed causeways are drowned. The bridge holds.'
+                             :'Low tide — the dashed causeways are open.',x0+6,y0+h+34);
+    ctx.textAlign='right'; ctx.fillText('M or Esc to close',x0+w-6,y0+h+34); }
+  ctx.restore();
+}
+
+function drawLighting(t){
+  // Golden hour into dusk: a warm wash, then blue dark with lit windows.
+  const warm = clamp(1-Math.abs(dayT-.68)/.24,0,1)*.22;
+  if(warm>0){ ctx.fillStyle=`rgba(255,150,60,${warm})`; ctx.fillRect(0,0,VW,VH); }
+  const dark = clamp((dayT-.72)/.28,0,1)*.52;
+  if(dark>0){ ctx.fillStyle=`rgba(14,22,58,${dark})`; ctx.fillRect(0,0,VW,VH);
+    // Stars as night falls.
+    ctx.fillStyle='rgba(255,255,240,.85)';
+    for(let i=0;i<90;i++){ const x=(i*173.3)%VW, y=(i*97.7)%(VH*.55);
+      ctx.globalAlpha=dark*(0.4+0.6*Math.abs(Math.sin(t*1.7+i)));
+      ctx.fillRect(x,y,2,2); }
+    ctx.globalAlpha=1;
+    // A soft pool of lantern light around the courier.
+    const px=player.x-cam.x+VW/2, py=player.y-cam.y+VH/2;
+    const g=ctx.createRadialGradient(px,py,30,px,py,300);
+    g.addColorStop(0,'rgba(255,214,140,.34)'); g.addColorStop(1,'rgba(255,214,140,0)');
+    ctx.fillStyle=g; ctx.fillRect(0,0,VW,VH);
+  }
+  if(weather==='rain'){
+    ctx.strokeStyle='rgba(190,220,240,.5)'; ctx.lineWidth=2; ctx.beginPath();
+    for(let i=0;i<130;i++){ const x=((i*137.5 + t*420)%(VW+80))-40;
+      const y=((i*211.3 + t*760)%(VH+60))-30;
+      ctx.moveTo(x,y); ctx.lineTo(x-7,y+22); }
+    ctx.stroke();
+    ctx.fillStyle='rgba(60,80,100,.14)'; ctx.fillRect(0,0,VW,VH);
+  }
+  // Vignette.
+  const v=ctx.createRadialGradient(VW/2,VH/2,Math.min(VW,VH)*.42,VW/2,VH/2,Math.max(VW,VH)*.78);
+  v.addColorStop(0,'rgba(0,0,0,0)'); v.addColorStop(1,'rgba(10,20,26,.34)');
+  ctx.fillStyle=v; ctx.fillRect(0,0,VW,VH);
+}
+
+function render(t){
+  ctx.setTransform(DPR,0,0,DPR,0,0);
+  ctx.fillStyle='#5d8a4e'; ctx.fillRect(0,0,VW,VH);
+  ctx.save();
+  ctx.translate(VW/2-cam.x, VH/2-cam.y);
+  drawTerrain(t);
+  for(const s of shells) if(!s.taken){
+    const bob=Math.sin(t*2.4+s.spin)*3;
+    ctx.fillStyle='rgba(255,240,210,.9)';
+    ctx.beginPath(); ctx.arc(s.x,s.y+bob,9,Math.PI*.95,Math.PI*2.05); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle='#d9a0b8'; ctx.lineWidth=2;
+    for(let i=-2;i<=2;i++){ ctx.beginPath(); ctx.moveTo(s.x,s.y+4+bob);
+      ctx.lineTo(s.x+i*4.4,s.y-8+bob); ctx.stroke(); }
+    ctx.fillStyle='rgba(255,255,255,.75)';
+    ctx.beginPath(); ctx.arc(s.x+13,s.y-14+bob,2.6,0,6.29); ctx.fill();
+  }
+  // Depth-sorted world objects.
+  const drawables=[];
+  for(const b of buildings) drawables.push({y:b.y+b.h, f:()=>drawBuilding(b)});
+  for(const L of LANDMARKS) drawables.push({y:L.y+80, f:()=>drawLandmark(L,t)});
+  for(const tr of trees) drawables.push({y:tr.y, f:()=>drawTree(tr,t)});
+  for(const n of npcs) drawables.push({y:n.y+16, f:()=>{
+    drawPerson(n.x,n.y,n.dir,n.walk,n.color,n.hat,false);
+    ctx.font='600 14.5px Georgia'; ctx.textAlign='center';
+    ctx.fillStyle='rgba(255,248,231,.95)';
+    ctx.shadowColor='rgba(20,40,30,.8)'; ctx.shadowBlur=4;
+    ctx.fillText(n.name,n.x,n.y-52); ctx.shadowBlur=0;
+    const q=QUESTS[questIdx];
+    if(!finished && ((carrying&&n.name===q.to)||(!carrying&&n.name===q.from))){
+      ctx.fillStyle='#ffd66e'; ctx.font='bold 22px Georgia';
+      ctx.fillText('!',n.x,n.y-70+Math.sin(t*3.4)*4); }
+  }});
+  drawables.push({y:cart.y+30, f:()=>drawCart(t)});
+  if(!player.inCart) drawables.push({y:player.y+16, f:()=>
+    drawPerson(player.x,player.y,player.dir,player.walk,'#2e6e6a','#e8b64c',true)});
+  else drawables.push({y:cart.y+31, f:()=>
+    drawPerson(cart.x-Math.cos(cart.a)*64, cart.y-Math.sin(cart.a)*64-16,
+               cart.a,0,'#2e6e6a','#e8b64c',true)});
+  drawables.sort((a,b)=>a.y-b.y).forEach(d=>d.f());
+  drawRoute();
+  // Birds drifting over the valley.
+  ctx.strokeStyle='rgba(40,55,60,.75)'; ctx.lineWidth=2.4; ctx.lineCap='round';
+  for(let i=0;i<7;i++){ const bx=((t*46+i*520)%(WORLD.w+300))-150;
+    const by=240+i*130+Math.sin(t*.9+i*2)*26, f=Math.sin(t*7+i*1.7)*5;
+    ctx.beginPath(); ctx.moveTo(bx-11,by+f); ctx.quadraticCurveTo(bx,by-5,bx,by);
+    ctx.quadraticCurveTo(bx,by-5,bx+11,by+f); ctx.stroke(); }
+  ctx.restore();
+  drawLighting(t);
+  drawMap(false);
+  if(showMap) drawMap(true);
+}
+
+/* ---------- screenshot staging (?shot=…) ----------
+   Real renders of the game's own code at scripted moments, used for the
+   entry screenshots; harmless in normal play. */
+const shot = new URLSearchParams(location.search).get('shot');
+if(shot==='town'){ player.x=960; player.y=1245; cart.x=1085; cart.y=1275; cart.a=.25; dayT=.3; }
+if(shot==='cart'){ player.x=1750; player.y=1300; cart.x=1750; cart.y=1300; cart.a=-.18;
+  player.inCart=true; carrying=true; dayT=.58; }
+if(shot==='lighthouse'){ player.x=2880; player.y=920; cart.x=2830; cart.y=960; cart.a=-.9;
+  questIdx=1; carrying=true; dayT=.8; }
+if(shot==='map'){ player.x=1500; player.y=1250; cart.x=1580; cart.y=1290;
+  carrying=true; showMap=true; dayT=.34; }
+cam.x=player.x; cam.y=player.y;
+
+refreshHud();
+if(!shot) setTimeout(()=>toast('See Maren at Gullwing Windmill — follow the golden route.'), 600);
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(.05,(now-last)/1000); last=now;
+  update(dt);
+  render(now/1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
